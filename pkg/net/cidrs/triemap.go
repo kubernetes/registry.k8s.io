@@ -17,6 +17,7 @@ limitations under the License.
 package cidrs
 
 import (
+	"encoding/binary"
 	"net/netip"
 )
 
@@ -28,93 +29,129 @@ import (
 //
 // NOTE: This is insert-only (no delete) and insertion is *not* thread-safe.
 //
-// Currently this is a simple TrieMap, in the future it may have compression.
-//
 // See: https://vincent.bernat.ch/en/blog/2017-ipv4-route-lookup-linux
 //
 // For benchmarks with real data see ./aws/mapper_test.go
 type TrieMap[V comparable] struct {
-	// This is the real triemap, but it only maps netip.Prefix / netip.Addr : int
-	// see: https://planetscale.com/blog/generics-can-make-your-go-code-slower
-	// The maps below map from int in this trie to generic value type V
-	//
-	// This is also cheaper in many cases because int will be smaller than V
-	// so we can store V only once in the map here, and int indexes into those
-	// maps in the trie structure, given than many trie nodes will map to the same
-	// V, as our target use-case is CIDR-to-cloud-region
+	// This is the real triemap, storing netip.Prefix -> int32 index into values.
+	// Keeping the inner trie non-generic and pointer-free avoids GC scanning
+	// overhead and improves cache locality.
 	trieMap trieMap
 
-	// simple inline bimap of int keys to V values
-	//
-	// the inner trie stores an int key index into keyToValue
-	//
-	// valueToKey is to cheapen checking if we've already inserted a given V
-	// and use the same key
-	keyToValue map[int]V
-	valueToKey map[V]int
+	// values maps uint32 trie keys to V values via direct slice indexing.
+	// valueToKey deduplicates repeated V insertions; lastValue avoids repeated
+	// map hashing when inserting batches of CIDRs for the same value.
+	values     []V
+	valueToKey map[V]uint32
+	lastValue  V
+	lastKey    uint32
+	hasLast    bool
 }
 
 // NewTrieMap[V] returns a new, properly allocated TrieMap[V]
 func NewTrieMap[V comparable]() *TrieMap[V] {
-	return &TrieMap[V]{
-		keyToValue: make(map[int]V),
-		valueToKey: make(map[V]int),
+	return &TrieMap[V]{}
+}
+
+// Reserve preallocates internal node arenas to reduce slice growth during bulk insertion.
+func (t *TrieMap[V]) Reserve(ipv4Nodes, ipv6Nodes int) {
+	if len(t.trieMap.ipv4Nodes) == 0 && ipv4Nodes > 0 {
+		t.trieMap.ipv4Nodes = make([]nibbleNode, 1, ipv4Nodes+1)
 	}
+	if len(t.trieMap.ipv6Nodes) == 0 && ipv6Nodes > 0 {
+		t.trieMap.ipv6Nodes = make([]nibbleNode, 1, ipv6Nodes+1)
+	}
+	if len(t.values) == 0 {
+		t.values = make([]V, 0, 256)
+		t.valueToKey = make(map[V]uint32, 256)
+	}
+}
+
+func (t *TrieMap[V]) valueKey(value V) uint32 {
+	if t.hasLast && value == t.lastValue {
+		return t.lastKey
+	}
+	if t.valueToKey == nil {
+		t.valueToKey = make(map[V]uint32)
+	}
+	key, alreadyHave := t.valueToKey[value]
+	if !alreadyHave {
+		// next key = length of values slice (insert-only, bounded well below 2^27)
+		key = uint32(len(t.values)) //nolint:gosec // distinct values count fits in 27-bit leafKeyMask
+		t.valueToKey[value] = key
+		t.values = append(t.values, value)
+	}
+	t.lastValue = value
+	t.lastKey = key
+	t.hasLast = true
+	return key
 }
 
 // Insert inserts value into TrieMap by index cidr
 // You can later match a netip.Addr to value with GetIP
 func (t *TrieMap[V]) Insert(cidr netip.Prefix, value V) {
-	key, alreadyHave := t.valueToKey[value]
-	if !alreadyHave {
-		// next key = length of map
-		// this structure is insert-only
-		key = len(t.keyToValue)
-		t.valueToKey[value] = key
-		t.keyToValue[key] = value
+	t.trieMap.Insert(cidr, t.valueKey(value))
+}
+
+// InsertBatch inserts all cidrs with the same value, resolving the value key once.
+func (t *TrieMap[V]) InsertBatch(cidrs []netip.Prefix, value V) {
+	key := t.valueKey(value)
+	for _, cidr := range cidrs {
+		t.trieMap.Insert(cidr, key)
 	}
-	t.trieMap.Insert(cidr, key)
 }
 
 // GetIP returns the associated value for the matching cidr if any with contains=true,
 // or else the default value of V and contains=false
 func (t *TrieMap[V]) GetIP(ip netip.Addr) (value V, contains bool) {
-	// NOTE: this is written so as not to shadow contains locally
-	// and so we can use value as a default-value for V without
-	// another variable, using the name also to document the return
-	key, c := t.trieMap.GetIP(ip)
-	contains = c
+	if !ip.IsValid() || ip.Zone() != "" {
+		return
+	}
+	var key uint32
+	if ip.Is4() {
+		key, contains = t.trieMap.getIPv4(ip)
+	} else {
+		key, contains = t.trieMap.getIPv6(ip)
+	}
 	if !contains {
 		return
 	}
-	value = t.keyToValue[key]
+	value = t.values[key]
 	return
 }
 
-// trieMap is the core implementation, but it only stores netip.Prefix : int
+const (
+	// leafFlag marks a trie slot as a terminal match rather than a child node index.
+	// Bits 27..30 hold the remaining prefix length within the table/nibble (1..12, smaller = shorter prefix);
+	// bits 0..26 hold the value key index.
+	leafFlag     = uint32(1) << 31
+	leafRemShift = 27
+	leafRemMask  = uint32(0xf) << leafRemShift
+	leafKeyMask  = uint32(0x07ffffff)
+)
+
+// nibbleNode is a 64-byte (one cache line) pointer-free 16-way trie node.
+// Slot value 0 means absent; top bit 1 means leaf match; otherwise child node index (>= 1).
+type nibbleNode [16]uint32
+
+// trieMap is the core implementation, storing netip.Prefix -> uint32 key.
+// IPv4 uses a 12-bit root table followed by 4-bit nibble nodes; IPv6 uses an
+// 8-bit root table followed by 4-bit nibble nodes. Index 0 in node slices is unused.
 type trieMap struct {
-	// surely ipv4 and ipv6 will be enough in our lifetime?
-	ipv4Root *trieNode
-	ipv6Root *trieNode
+	ipv4Root    [4096]uint32
+	ipv6Root    [256]uint32
+	ipv4Nodes   []nibbleNode
+	ipv6Nodes   []nibbleNode
+	ipv4RootKey uint32
+	ipv6RootKey uint32
+	hasIPv4Root bool
+	hasIPv6Root bool
 }
 
-// TODO: path compression
-type trieNode struct {
-	// children for 0 and 1 bits
-	child0 *trieNode
-	child1 *trieNode
-	// both of these values will be set together or not set
-	// so we place them in a sub struct to save memory at the cost
-	// of chasing one additional pointer per trie node checked
-	value *nodeValue
-}
-
-type nodeValue struct {
-	cidr netip.Prefix
-	key  int
-}
-
-func (t *trieMap) Insert(cidr netip.Prefix, key int) {
+func (t *trieMap) Insert(cidr netip.Prefix, key uint32) {
+	if !cidr.IsValid() {
+		return
+	}
 	if cidr.Addr().Is4() {
 		t.insertIPV4(cidr, key)
 	} else {
@@ -122,169 +159,234 @@ func (t *trieMap) Insert(cidr netip.Prefix, key int) {
 	}
 }
 
-func (t *trieMap) insertIPV4(cidr netip.Prefix, key int) {
-	// ensure root node
-	if t.ipv4Root == nil {
-		t.ipv4Root = &trieNode{}
+// setLeaf writes a terminal prefix match into slots [base, base+count),
+// preserving shorter (smaller rem) prefixes already present in any slot.
+func setLeaf(slots []uint32, base, count, rem, key uint32) {
+	remBits := rem << leafRemShift
+	entry := leafFlag | remBits | key
+	for i := base; i < base+count; i++ {
+		cur := slots[i]
+		if cur&leafFlag != 0 && (cur&leafRemMask) < remBits {
+			continue
+		}
+		slots[i] = entry
 	}
+}
 
-	// walk bits high to low, inserting matching ip path up to mask bits
-	curr := t.ipv4Root
+// allocNode returns the index of the next zeroed nibbleNode, avoiding a 64-byte
+// zero copy when preallocated capacity is available.
+func allocNode(nodes *[]nibbleNode) uint32 {
+	s := *nodes
+	idx := uint32(len(s)) //nolint:gosec // trie node arena index fits well within uint32
+	if len(s) < cap(s) {
+		*nodes = s[:idx+1]
+	} else {
+		*nodes = append(s, nibbleNode{})
+	}
+	return idx
+}
+
+func (t *trieMap) insertIPV4(cidr netip.Prefix, key uint32) {
+	bits := cidr.Bits()
+	if bits == 0 {
+		t.ipv4RootKey = key
+		t.hasIPv4Root = true
+		return
+	}
 	ip := cidr.Addr().As4()
-	// first cast to uint32 for fast bit access
-	// NOTE: IP addresses are big endian, so the low bits are in the last byte
-	ipInt := uint32(ip[3]) | uint32(ip[2])<<8 | uint32(ip[1])<<16 | uint32(ip[0])<<24
-	bits := cidr.Bits()
-	for i := 31; i >= (32 - bits); i-- {
-		if (ipInt & (uint32(1) << i)) != 0 {
-			if curr.child1 == nil {
-				curr.child1 = &trieNode{}
-			}
-			curr = curr.child1
-		} else {
-			if curr.child0 == nil {
-				curr.child0 = &trieNode{}
-			}
-			curr = curr.child0
+	ipInt := binary.BigEndian.Uint32(ip[:])
+	if bits <= 12 {
+		shift := uint32(12 - bits) //nolint:gosec // bits is in [1, 12]
+		base := (ipInt >> (20 + shift)) << shift
+		setLeaf(t.ipv4Root[:], base, uint32(1)<<shift, uint32(bits), key) //nolint:gosec // bits is in [1, 12]
+		return
+	}
+	if len(t.ipv4Nodes) == 0 {
+		t.ipv4Nodes = make([]nibbleNode, 1, 16)
+	}
+	rootIdx := ipInt >> 20
+	curr := t.ipv4Root[rootIdx]
+	if curr&leafFlag != 0 {
+		return
+	}
+	if curr == 0 {
+		curr = allocNode(&t.ipv4Nodes)
+		t.ipv4Root[rootIdx] = curr
+	}
+	ipInt <<= 12
+	bits -= 12
+	for bits > 4 {
+		nib := ipInt >> 28
+		next := t.ipv4Nodes[curr][nib]
+		if next&leafFlag != 0 {
+			return
 		}
+		if next == 0 {
+			next = allocNode(&t.ipv4Nodes)
+			t.ipv4Nodes[curr][nib] = next
+		}
+		curr = next
+		ipInt <<= 4
+		bits -= 4
 	}
-	curr.value = &nodeValue{
-		cidr: cidr,
-		key:  key,
+	if bits == 4 {
+		nib := ipInt >> 28
+		cur := t.ipv4Nodes[curr][nib]
+		if cur&leafFlag == 0 || (cur&leafRemMask) >= 4<<leafRemShift {
+			t.ipv4Nodes[curr][nib] = leafFlag | (4 << leafRemShift) | key
+		}
+		return
 	}
+	shift := uint32(4 - bits) //nolint:gosec // bits is in [1, 3]
+	base := (ipInt >> (28 + shift)) << shift
+	setLeaf(t.ipv4Nodes[curr][:], base, uint32(1)<<shift, uint32(bits), key) //nolint:gosec // bits is in [1, 3]
 }
 
-func (t *trieMap) insertIPV6(cidr netip.Prefix, key int) {
-	// ensure root node
-	if t.ipv6Root == nil {
-		t.ipv6Root = &trieNode{}
+func (t *trieMap) insertIPV6(cidr netip.Prefix, key uint32) {
+	bits := cidr.Bits()
+	if bits == 0 {
+		t.ipv6RootKey = key
+		t.hasIPv6Root = true
+		return
 	}
-
-	// walk bits high to low, inserting matching ip path up to mask bits
-	curr := t.ipv6Root
 	ip := cidr.Addr().As16()
-	bits := cidr.Bits()
-	// first cast ip to two uint64 for fast bit access
-	// NOTE: IP addresses are big endian, so the low bits are in the last byte
-	ipLo := uint64(ip[15]) | uint64(ip[14])<<8 | uint64(ip[13])<<16 | uint64(ip[12])<<24 |
-		uint64(ip[11])<<32 | uint64(ip[10])<<40 | uint64(ip[9])<<48 | uint64(ip[8])<<56
-	ipHi := uint64(ip[7]) | uint64(ip[6])<<8 | uint64(ip[5])<<16 | uint64(ip[4])<<24 |
-		uint64(ip[3])<<32 | uint64(ip[2])<<40 | uint64(ip[1])<<48 | uint64(ip[0])<<56
-	for i := 127; i >= (128 - bits); i-- {
-		bit := false
-		if i > 63 {
-			bit = (ipHi & (uint64(1) << (i - 64))) != 0
-		} else {
-			bit = (ipLo & (uint64(1) << i)) != 0
-		}
-		if bit {
-			if curr.child1 == nil {
-				curr.child1 = &trieNode{}
-			}
-			curr = curr.child1
-		} else {
-			if curr.child0 == nil {
-				curr.child0 = &trieNode{}
-			}
-			curr = curr.child0
-		}
+	ipHi := binary.BigEndian.Uint64(ip[:8])
+	if bits <= 8 {
+		shift := uint32(8 - bits)                                         //nolint:gosec // bits is in [1, 8]
+		base := uint32(ipHi>>(56+shift)) << shift                         //nolint:gosec // shifted value is in [0, 255]
+		setLeaf(t.ipv6Root[:], base, uint32(1)<<shift, uint32(bits), key) //nolint:gosec // bits is in [1, 8]
+		return
 	}
-	curr.value = &nodeValue{
-		cidr: cidr,
-		key:  key,
+	if len(t.ipv6Nodes) == 0 {
+		t.ipv6Nodes = make([]nibbleNode, 1, 16)
 	}
+	rootIdx := ipHi >> 56
+	curr := t.ipv6Root[rootIdx]
+	if curr&leafFlag != 0 {
+		return
+	}
+	if curr == 0 {
+		curr = allocNode(&t.ipv6Nodes)
+		t.ipv6Root[rootIdx] = curr
+	}
+	ipHi <<= 8
+	bits -= 8
+	for i := 0; i < 14 && bits > 4; i++ {
+		nib := ipHi >> 60
+		next := t.ipv6Nodes[curr][nib]
+		if next&leafFlag != 0 {
+			return
+		}
+		if next == 0 {
+			next = allocNode(&t.ipv6Nodes)
+			t.ipv6Nodes[curr][nib] = next
+		}
+		curr = next
+		ipHi <<= 4
+		bits -= 4
+	}
+	if bits <= 4 && cidr.Bits() <= 64 {
+		if bits == 4 {
+			nib := ipHi >> 60
+			cur := t.ipv6Nodes[curr][nib]
+			if cur&leafFlag == 0 || (cur&leafRemMask) >= 4<<leafRemShift {
+				t.ipv6Nodes[curr][nib] = leafFlag | (4 << leafRemShift) | key
+			}
+			return
+		}
+		shift := uint32(4 - bits)                                                //nolint:gosec // bits is in [1, 3]
+		base := uint32(ipHi>>(60+shift)) << shift                                //nolint:gosec // shifted value is in [0, 15]
+		setLeaf(t.ipv6Nodes[curr][:], base, uint32(1)<<shift, uint32(bits), key) //nolint:gosec // bits is in [1, 3]
+		return
+	}
+	ipLo := binary.BigEndian.Uint64(ip[8:])
+	for bits > 4 {
+		nib := ipLo >> 60
+		next := t.ipv6Nodes[curr][nib]
+		if next&leafFlag != 0 {
+			return
+		}
+		if next == 0 {
+			next = allocNode(&t.ipv6Nodes)
+			t.ipv6Nodes[curr][nib] = next
+		}
+		curr = next
+		ipLo <<= 4
+		bits -= 4
+	}
+	shift := uint32(4 - bits)                                                //nolint:gosec // bits is in [1, 4]
+	base := uint32(ipLo>>(60+shift)) << shift                                //nolint:gosec // shifted value is in [0, 15]
+	setLeaf(t.ipv6Nodes[curr][:], base, uint32(1)<<shift, uint32(bits), key) //nolint:gosec // bits is in [1, 4]
 }
 
-func (t *trieMap) GetIP(ip netip.Addr) (int, bool) {
-	if ip.Is4() {
-		return t.getIPv4(ip)
+func (t *trieMap) getIPv4(addr netip.Addr) (uint32, bool) {
+	if t.hasIPv4Root {
+		return t.ipv4RootKey, true
 	}
-	return t.getIPv6(ip)
-}
-
-func (t *trieMap) getIPv4(addr netip.Addr) (int, bool) {
-	// check the root first
-	curr := t.ipv4Root
-	if curr == nil {
-		return -1, false
-	}
-	if curr.value != nil && curr.value.cidr.Contains(addr) {
-		return curr.value.key, true
-	}
-	// walk IP bits high to low, checking if current node matches
 	ip := addr.As4()
-	// first cast to uint32 for fast bit access
-	// NOTE: IP addresses are big endian, so the low bits are in the last byte
-	ipInt := uint32(ip[3]) | uint32(ip[2])<<8 | uint32(ip[1])<<16 | uint32(ip[0])<<24
-	for i := 31; i >= 0; i-- {
-		// walk based on current address bit
-		if (ipInt & (uint32(1) << i)) != 0 {
-			if curr.child1 != nil {
-				curr = curr.child1
-			} else {
-				// dead end
-				break
-			}
-		} else {
-			if curr.child0 != nil {
-				curr = curr.child0
-			} else {
-				// dead end
-				break
-			}
-		}
-		// check for a match in the current node
-		if curr.value != nil && curr.value.cidr.Contains(addr) {
-			return curr.value.key, true
-		}
+	ipInt := binary.BigEndian.Uint32(ip[:])
+	entry := t.ipv4Root[ipInt>>20]
+	if entry == 0 {
+		return 0, false
 	}
-	return -1, false
+	if entry&leafFlag != 0 {
+		return entry & leafKeyMask, true
+	}
+	nodes := t.ipv4Nodes
+	curr := entry
+	ipInt <<= 12
+	for range 5 {
+		entry = nodes[curr][ipInt>>28]
+		if entry == 0 {
+			break
+		}
+		if entry&leafFlag != 0 {
+			return entry & leafKeyMask, true
+		}
+		curr = entry
+		ipInt <<= 4
+	}
+	return 0, false
 }
 
-func (t *trieMap) getIPv6(addr netip.Addr) (int, bool) {
-	// check the root first
-	curr := t.ipv6Root
-	if curr == nil {
-		return -1, false
+func (t *trieMap) getIPv6(addr netip.Addr) (uint32, bool) {
+	if t.hasIPv6Root {
+		return t.ipv6RootKey, true
 	}
-	if curr.value != nil && curr.value.cidr.Contains(addr) {
-		return curr.value.key, true
-	}
-	// walk IP bits high to low, checking if current node matches
-	// first cast ip to two uint64 for fast bit access
 	ip := addr.As16()
-	// NOTE: IP addresses are big endian, so the low bits are in the last byte
-	ipLo := uint64(ip[15]) | uint64(ip[14])<<8 | uint64(ip[13])<<16 | uint64(ip[12])<<24 |
-		uint64(ip[11])<<32 | uint64(ip[10])<<40 | uint64(ip[9])<<48 | uint64(ip[8])<<56
-	ipHi := uint64(ip[7]) | uint64(ip[6])<<8 | uint64(ip[5])<<16 | uint64(ip[4])<<24 |
-		uint64(ip[3])<<32 | uint64(ip[2])<<40 | uint64(ip[1])<<48 | uint64(ip[0])<<56
-	for i := 127; i >= 0; i-- {
-		bit := false
-		if i > 63 {
-			bit = (ipHi & (uint64(1) << (i - 64))) != 0
-		} else {
-			bit = (ipLo & (uint64(1) << i)) != 0
-		}
-		// walk based on current address bit
-		if bit {
-			if curr.child1 != nil {
-				curr = curr.child1
-			} else {
-				// dead end
-				break
-			}
-		} else {
-			if curr.child0 != nil {
-				curr = curr.child0
-			} else {
-				// dead end
-				break
-			}
-		}
-		// check for a match in the current node
-		if curr.value != nil && curr.value.cidr.Contains(addr) {
-			return curr.value.key, true
-		}
+	ipHi := binary.BigEndian.Uint64(ip[:8])
+	entry := t.ipv6Root[ipHi>>56]
+	if entry == 0 {
+		return 0, false
 	}
-	return -1, false
+	if entry&leafFlag != 0 {
+		return entry & leafKeyMask, true
+	}
+	nodes := t.ipv6Nodes
+	curr := entry
+	ipHi <<= 8
+	for range 14 {
+		entry = nodes[curr][ipHi>>60]
+		if entry == 0 {
+			return 0, false
+		}
+		if entry&leafFlag != 0 {
+			return entry & leafKeyMask, true
+		}
+		curr = entry
+		ipHi <<= 4
+	}
+	ipLo := binary.BigEndian.Uint64(ip[8:])
+	for range 16 {
+		entry = nodes[curr][ipLo>>60]
+		if entry == 0 {
+			break
+		}
+		if entry&leafFlag != 0 {
+			return entry & leafKeyMask, true
+		}
+		curr = entry
+		ipLo <<= 4
+	}
+	return 0, false
 }

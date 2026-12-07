@@ -72,3 +72,74 @@ func TestTrieMapSlashZero(t *testing.T) {
 		t.Fatalf("TrieMap failed to match IPv6 with all IPs in one /0")
 	}
 }
+
+func TestTrieMapIPv6AndOverlappingPrefixes(t *testing.T) {
+	trieMap := NewTrieMap[string]()
+	// Shorter IPv4 prefix before longer within same nibble and across nibbles
+	trieMap.Insert(netip.MustParsePrefix("10.0.0.0/21"), "short-v4")
+	trieMap.Insert(netip.MustParsePrefix("10.0.0.0/24"), "long-same-nibble-v4")
+	trieMap.Insert(netip.MustParsePrefix("10.0.0.1/32"), "long-cross-nibble-v4")
+	// Longer before shorter within same nibble
+	trieMap.Insert(netip.MustParsePrefix("10.1.0.0/24"), "long-first-v4")
+	trieMap.Insert(netip.MustParsePrefix("10.1.0.0/21"), "short-second-v4")
+	// Short prefixes landing directly in the 12-bit IPv4 and 8-bit IPv6 root tables
+	trieMap.Insert(netip.MustParsePrefix("20.0.0.0/8"), "root-v4")
+	trieMap.Insert(netip.MustParsePrefix("20.1.0.0/16"), "under-root-v4")
+	trieMap.Insert(netip.MustParsePrefix("2400::/8"), "root-v6")
+	trieMap.Insert(netip.MustParsePrefix("2400:1::/32"), "under-root-v6")
+	// Shorter IPv6 prefix before longer in both ipHi and ipLo (> /64)
+	trieMap.Insert(netip.MustParsePrefix("2001:db8:1::/48"), "short-v6-hi")
+	trieMap.Insert(netip.MustParsePrefix("2001:db8:1::1/128"), "long-v6-hi")
+	trieMap.Insert(netip.MustParsePrefix("2001:db8:2::/96"), "short-v6-lo")
+	trieMap.Insert(netip.MustParsePrefix("2001:db8:2::1/128"), "long-v6-lo")
+
+	checks := []struct {
+		ip   string
+		want string
+		ok   bool
+	}{
+		{"10.0.0.1", "short-v4", true},
+		{"10.1.0.1", "short-second-v4", true},
+		{"20.1.2.3", "root-v4", true},
+		{"2400:1::1", "root-v6", true},
+		{"2001:db8:1::1", "short-v6-hi", true},
+		{"2001:db8:2::1", "short-v6-lo", true},
+		{"2001:db9::1", "", false},  // miss in ipHi after root hit
+		{"2600::1", "", false},      // miss directly in ipv6Root
+		{"198.51.100.1", "", false}, // miss directly in ipv4Root
+	}
+	for _, tc := range checks {
+		got, ok := trieMap.GetIP(netip.MustParseAddr(tc.ip))
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("GetIP(%s) = (%q, %t), want (%q, %t)", tc.ip, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestTrieMapZeroValueAndInvalidPrefix(t *testing.T) {
+	var zero TrieMap[string]
+	if _, ok := zero.GetIP(netip.MustParseAddr("192.0.2.1")); ok {
+		t.Fatal("expected zero-value TrieMap IPv4 lookup to return false")
+	}
+	if _, ok := zero.GetIP(netip.MustParseAddr("2001:db8::1")); ok {
+		t.Fatal("expected zero-value TrieMap IPv6 lookup to return false")
+	}
+	zero.Insert(netip.Prefix{}, "ignored")
+	if _, ok := zero.GetIP(netip.MustParseAddr("192.0.2.1")); ok {
+		t.Fatal("expected invalid prefix insert to be ignored")
+	}
+}
+
+func TestTrieMapRejectsInvalidAndZonedAddresses(t *testing.T) {
+	trie := NewTrieMap[string]()
+	trie.Insert(netip.MustParsePrefix("::/0"), "all-v6")
+	trie.Insert(netip.MustParsePrefix("2001:db8::/32"), "doc-v6")
+
+	if got, ok := trie.GetIP(netip.Addr{}); ok {
+		t.Fatalf("GetIP(netip.Addr{}) = (%q, true), want false", got)
+	}
+	zoned := netip.MustParseAddr("2001:db8::1%eth0")
+	if got, ok := trie.GetIP(zoned); ok {
+		t.Fatalf("GetIP(%s) = (%q, true), want false", zoned, got)
+	}
+}

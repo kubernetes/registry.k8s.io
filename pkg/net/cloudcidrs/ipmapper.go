@@ -22,10 +22,9 @@ import "k8s.io/registry.k8s.io/pkg/net/cidrs"
 // for the clouds we have data for, currently GCP, AWS, and Azure
 func NewIPMapper() cidrs.IPMapper[IPInfo] {
 	t := cidrs.NewTrieMap[IPInfo]()
+	t.Reserve(12000, 12000)
 	for info, cidrs := range regionToRanges {
-		for _, cidr := range cidrs {
-			t.Insert(cidr, info)
-		}
+		t.InsertBatch(cidrs, info)
 	}
 	return t
 }
