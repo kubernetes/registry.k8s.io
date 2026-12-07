@@ -21,7 +21,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 )
 
 // Get gets the client IP for an http.Request
@@ -45,7 +44,10 @@ func Get(r *http.Request) (netip.Addr, error) {
 	// Caution: The load balancer does not verify any IP addresses that
 	// precede <client-ip>,<load-balancer-ip> in this header.
 	// The preceding IP addresses might contain other characters, including spaces.
-	rawXFwdFor := r.Header.Get("X-Forwarded-For")
+	var rawXFwdFor string
+	if vals := r.Header["X-Forwarded-For"]; len(vals) > 0 {
+		rawXFwdFor = vals[0]
+	}
 	// clearly we are not in cloud if this header is not set, we can use
 	// r.RemoteAddr in that case to support local testing
 	// Go http server will always set this value for us
@@ -54,27 +56,80 @@ func Get(r *http.Request) (netip.Addr, error) {
 		if err != nil {
 			return netip.Addr{}, err
 		}
-		return netip.ParseAddr(host)
+		return parseAddrFast(host)
 	}
 	// assume we are in cloud run, get <client-ip> from load balancer header
 	// local tests with direct connection to the server can also fake this
 	// header which is fine + useful
 	//
-	// we want the contents between the second to last comma and the last comma
-	// or if only one comma between the start of the string and the last comma
-	keys := strings.FieldsFunc(rawXFwdFor, func(r rune) bool {
-		return r == ',' || r == ' '
-	})
-	switch len(keys) {
-	case 0:
+	// we want the second-to-last token (separated by ',' or ' '),
+	// or the only token if there is just one (direct Cloud Run access)
+	end := len(rawXFwdFor)
+	for end > 0 && (rawXFwdFor[end-1] == ',' || rawXFwdFor[end-1] == ' ') {
+		end--
+	}
+	if end == 0 {
 		return netip.Addr{}, fmt.Errorf("invalid X-Forwarded-For value: %s", rawXFwdFor)
-	case 1:
+	}
+	start := end
+	for start > 0 && rawXFwdFor[start-1] != ',' && rawXFwdFor[start-1] != ' ' {
+		start--
+	}
+	last := rawXFwdFor[start:end]
+	end = start
+	for end > 0 && (rawXFwdFor[end-1] == ',' || rawXFwdFor[end-1] == ' ') {
+		end--
+	}
+	if end == 0 {
 		// direct access to the Cloud Run endpoint (no GCLB in front):
 		// Cloud Run's frontend sets X-Forwarded-For to just <client-ip>
-		return netip.ParseAddr(keys[0])
-	default:
-		// behind GCLB: <client-ip>,<load-balancer-ip> so the client-ip is
-		// 2 from the end
-		return netip.ParseAddr(keys[len(keys)-2])
+		return parseAddrFast(last)
 	}
+	start = end
+	for start > 0 && rawXFwdFor[start-1] != ',' && rawXFwdFor[start-1] != ' ' {
+		start--
+	}
+	// behind GCLB: <client-ip>,<load-balancer-ip> so the client-ip is
+	// 2 from the end
+	return parseAddrFast(rawXFwdFor[start:end])
+}
+
+// parseAddrFast parses strict dotted-quad IPv4 addresses in a single pass and
+// falls back to netip.ParseAddr for IPv6 or malformed inputs.
+func parseAddrFast(s string) (netip.Addr, error) {
+	n := len(s)
+	if n >= 7 && n <= 15 {
+		var octets [4]byte
+		var octet, part int
+		digits := 0
+		valid := true
+		for i := range n {
+			c := s[i]
+			if d := c - '0'; d <= 9 {
+				if digits == 1 && octet == 0 {
+					valid = false
+					break
+				}
+				octet = octet*10 + int(d)
+				digits++
+				if octet > 255 {
+					valid = false
+					break
+				}
+			} else if c == '.' && digits > 0 && part < 3 {
+				octets[part] = byte(octet)
+				part++
+				octet = 0
+				digits = 0
+			} else {
+				valid = false
+				break
+			}
+		}
+		if valid && part == 3 && digits > 0 {
+			octets[3] = byte(octet)
+			return netip.AddrFrom4(octets), nil
+		}
+	}
+	return netip.ParseAddr(s)
 }

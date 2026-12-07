@@ -132,3 +132,34 @@ func TestGet(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAddrFastMatchesStdlib(t *testing.T) {
+	cases := []string{
+		"", "0.0.0.0", "1.2.3.4", "10.0.0.1", "127.0.0.1", "192.168.1.1", "255.255.255.255",
+		"35.180.1.1", "52.94.76.1", "203.0.113.42",
+		"01.2.3.4", "1.02.3.4", "1.2.03.4", "1.2.3.04", "00.0.0.0", "1.2.3.00",
+		"256.1.1.1", "1.256.1.1", "1.2.256.1", "1.2.3.256", "999.999.999.999",
+		"1.2.3.a", "1.2..4", "1.2.3", "1.2.3.", ".1.2.3", "1.2.3.4.5", " 1.2.3.4", "1.2.3.4 ",
+		"::1", "2001:db8::1", "2600:1f01:4874::47", "::ffff:192.0.2.1", "fe80::1%eth0", "not-an-ip",
+	}
+	for _, s := range cases {
+		got, gotErr := parseAddrFast(s)
+		want, wantErr := netip.ParseAddr(s)
+		if (gotErr != nil) != (wantErr != nil) || (gotErr == nil && got != want) {
+			t.Fatalf("parseAddrFast(%q) = (%v, %v), netip.ParseAddr = (%v, %v)", s, got, gotErr, want, wantErr)
+		}
+	}
+}
+
+func FuzzParseAddrFast(f *testing.F) {
+	for _, seed := range []string{"0.0.0.0", "255.255.255.255", "01.2.3.4", "256.0.0.1", "1.2.3", "::1", "2001:db8::1"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		got, gotErr := parseAddrFast(s)
+		want, wantErr := netip.ParseAddr(s)
+		if (gotErr != nil) != (wantErr != nil) || (gotErr == nil && got != want) {
+			t.Fatalf("parseAddrFast(%q) = (%v, %v), netip.ParseAddr = (%v, %v)", s, got, gotErr, want, wantErr)
+		}
+	})
+}
