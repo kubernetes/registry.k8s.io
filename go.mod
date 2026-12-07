@@ -1,6 +1,6 @@
 module k8s.io/registry.k8s.io
 
-go 1.26.8
+go 1.26.11
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.43.1

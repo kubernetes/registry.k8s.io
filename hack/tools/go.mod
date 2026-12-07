@@ -1,6 +1,6 @@
 module k8s.io/registry.k8s.io/hack/tools
 
-go 1.26.5
+go 1.26.11
 
 require (
 	github.com/golangci/golangci-lint/v2 v2.12.2
