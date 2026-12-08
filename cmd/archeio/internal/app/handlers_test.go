@@ -19,14 +19,25 @@ package app
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/go-logr/zapr"
+	"go.uber.org/zap"
+	"k8s.io/klog/v2"
 )
+
+// reTraceID independently validates W3C trace-context 128-bit hex trace IDs in tests.
+var reTraceID = regexp.MustCompile("^[0-9a-fA-F]{32}$")
 
 func TestMakeHandler(t *testing.T) {
 	registryConfig := RegistryConfig{
@@ -217,7 +228,7 @@ func TestTraceIDGenerationFailure(t *testing.T) {
 
 	// serveToken cannot issue a token without an ID
 	recorder := httptest.NewRecorder()
-	serveToken(recorder, httptest.NewRequest("GET", "http://localhost:8080/token", nil))
+	serveToken(recorder, httptest.NewRequest("GET", "http://localhost:8080/token", nil), klog.V(2))
 	if status := recorder.Result().StatusCode; status != http.StatusInternalServerError {
 		t.Fatalf("expected 500 from /token, got: %v", status)
 	}
@@ -254,8 +265,8 @@ func TestRequestScheme(t *testing.T) {
 		t.Fatalf("expected https, got: %q", got)
 	}
 }
-func (f *fakeBlobsChecker) BlobExists(blobURL, _ string) bool {
-	return f.knownURLs[blobURL]
+func (f *fakeBlobsChecker) BlobExistsBucket(_ uint8, blobBase, digest, _ string) bool {
+	return f.knownURLs[blobBase+digest]
 }
 
 type fakeUpstreamChecker struct {
@@ -264,6 +275,10 @@ type fakeUpstreamChecker struct {
 
 func (f *fakeUpstreamChecker) Missing(contentURL, _ string) bool {
 	return f.missingURLs[contentURL]
+}
+
+func (f *fakeUpstreamChecker) MissingParts(base, suffix, traceID string) bool {
+	return f.Missing(base+suffix, traceID)
 }
 
 type recordingUpstreamChecker struct {
@@ -278,6 +293,9 @@ func (r *recordingUpstreamChecker) Missing(contentURL, _ string) bool {
 	return true
 }
 
+func (r *recordingUpstreamChecker) MissingParts(base, suffix, traceID string) bool {
+	return r.Missing(base+suffix, traceID)
+}
 func TestSignatureUpstreamFallbackSkipsChecks(t *testing.T) {
 	manifest := "http://localhost:8080/v2/pause/manifests/sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e"
 	testCases := []struct {
@@ -735,5 +753,209 @@ func TestPullSessionCorrelation(t *testing.T) {
 		if got := location.Query().Get(traceIDQueryParam); got != pullID {
 			t.Fatalf("expected trace ID %q in location for %q, got: %q", pullID, target, got)
 		}
+	}
+}
+
+func TestHandlerFastPathEdgeCasesAndVerboseLogging(t *testing.T) {
+	// Edge cases for parsers & redirect helpers
+	if isValidTraceID("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") {
+		t.Fatal("expected non-hex 32-char trace ID to fail")
+	}
+	if _, _, _, ok := parseV2Path("/v1/pause/blobs/sha256:abc"); ok {
+		t.Fatal("expected non-/v2/ path to fail")
+	}
+	if _, _, _, ok := parseV2Path("/v2/x"); ok {
+		t.Fatal("expected short /v2/ path to fail")
+	}
+	if _, ok := parseDigest("sha256:bad$char"); ok {
+		t.Fatal("expected invalid digest char to fail")
+	}
+	if _, ok := parseDigest("sha256:a:b"); ok {
+		t.Fatal("expected parseDigest to reject double colon (sha256:a:b)")
+	}
+	if _, ok := parseDigest("sha25:a:b"); ok {
+		t.Fatal("expected parseDigest to reject double colon (sha25:a:b)")
+	}
+	if _, ok := parseDigest("a:bcde:deadbeef"); ok {
+		t.Fatal("expected parseDigest to reject colon in algorithm at index 6")
+	}
+	if colon, ok := parseDigest("abc123:deadbeef"); !ok || colon != 6 {
+		t.Fatalf("expected parseDigest to accept 6-char algo, got colon=%d ok=%v", colon, ok)
+	}
+	if colon, ok := parseDigest("sha512:deadbeef"); !ok || colon != 6 {
+		t.Fatalf("expected parseDigest to accept sha512, got colon=%d ok=%v", colon, ok)
+	}
+	if isCosignTag("sha256-" + strings.Repeat("a", 64) + ".bad") {
+		t.Fatal("expected invalid cosign suffix to fail")
+	}
+	if isCosignTag("sha256-" + strings.Repeat("Z", 64) + ".sig") {
+		t.Fatal("expected uppercase hex cosign tag to fail")
+	}
+	for _, bad := range []string{"", "/", "/a/", "/a//b", "/a/./b", "/a/../b"} {
+		if ok, _ := checkSuffix(bad); ok {
+			t.Fatalf("expected checkSuffix(%q) to return cleanPath=false", bad)
+		}
+	}
+	if ok, clean := checkSuffix("/pause/manifests/v1%200"); !ok || clean {
+		t.Fatalf("expected cleanPath=true, cleanRedirect=false for percent path, got (%t, %t)", ok, clean)
+	}
+	// Differential check: whenever checkSuffix reports cleanPath=true,
+	// path.Join("/v2/", base, suffix) must equal path.Join("/v2/", base)+suffix
+	// and suffix must not contain '?' (which would alter withTraceID's '?' vs '&' joiner).
+	const base = "k8s-artifacts-prod/images"
+	cleanedBase := path.Join("/v2/", base)
+	for _, suffix := range []string{
+		"/pause/manifests/latest",
+		"/pause/blobs/sha256:da86e6ba",
+		"/a/b/c/tags/list",
+		"/pause/manifests/v1.0",
+		"/pause/manifests/..hidden",
+		"/pause/manifests/.hidden",
+		"/pause/manifests/v1%200",
+		"/pause/manifests/v1?foo=bar",
+		"/pause//manifests/latest",
+		"/pause/./manifests/latest",
+		"/pause/../manifests/latest",
+		"/pause/manifests/.",
+		"/pause/manifests/..",
+		"/pause/",
+		"/",
+		"",
+	} {
+		cleanPath, _ := checkSuffix(suffix)
+		wantSame := suffix != "" && path.Join("/v2/", base, suffix) == cleanedBase+suffix && !strings.Contains(suffix, "?")
+		if cleanPath != wantSame {
+			t.Fatalf("checkSuffix(%q) cleanPath=%t, want %t (path.Join=%q)", suffix, cleanPath, wantSame, path.Join("/v2/", base, suffix))
+		}
+	}
+	if got := buildTargetURL("https://example.com/v2", "/pause/manifests/latest", "", ""); got != "https://example.com/v2/pause/manifests/latest" {
+		t.Fatalf("unexpected buildTargetURL: %q", got)
+	}
+	// buildTargetURL with rawQuery and empty traceID
+	if got := buildTargetURL("https://example.com/v2", "/pause/referrers/sha256:abc", "artifactType=x", ""); got != "https://example.com/v2/pause/referrers/sha256:abc?artifactType=x" {
+		t.Fatalf("unexpected buildTargetURL: %q", got)
+	}
+	// redirectV2 fallback on non-clean URL and & escaping on clean URL
+	rec := httptest.NewRecorder()
+	redirectV2(rec, httptest.NewRequest("GET", "http://localhost/", nil), "", "/relative/path", false)
+	if rec.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307 fallback redirect, got %d", rec.Code)
+	}
+	headRec := httptest.NewRecorder()
+	redirectTemporaryClean(headRec, httptest.NewRequest("HEAD", "http://localhost/", nil), "4bf92f3577b34da6a3ce929d0e0e4736", "https://example.com/v2/p?rid=4bf92f3577b34da6a3ce929d0e0e4736", false)
+	if headRec.Code != http.StatusTemporaryRedirect || headRec.Header().Get("Content-Type") != "text/html; charset=utf-8" || headRec.Header().Get("Location") != "https://example.com/v2/p?rid=4bf92f3577b34da6a3ce929d0e0e4736" || headRec.Body.Len() != 0 {
+		t.Fatalf("unexpected HEAD redirect: code=%d ct=%q loc=%q body=%q", headRec.Code, headRec.Header().Get("Content-Type"), headRec.Header().Get("Location"), headRec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	redirectTemporaryClean(rec, httptest.NewRequest("GET", "http://localhost/", nil), "4bf92f3577b34da6a3ce929d0e0e4736", "https://example.com/v2/p?a=1&rid=4bf92f3577b34da6a3ce929d0e0e4736", true)
+	if !strings.Contains(rec.Body.String(), "&amp;") {
+		t.Fatalf("expected HTML-escaped &amp; in redirect body, got %q", rec.Body.String())
+	}
+
+	// Exercise V(2)/V(3) logging paths and non-clean suffix fallbacks with discard logger
+	if flag.Lookup("v") == nil {
+		klog.InitFlags(nil)
+	}
+	prevV := flag.Lookup("v").Value.String()
+	if err := flag.Set("v", "3"); err != nil {
+		t.Fatalf("set -v=3: %v", err)
+	}
+	klog.SetLogger(zapr.NewLogger(zap.NewNop()))
+	defer func() {
+		klog.ClearLogger()
+		_ = flag.Set("v", prevV)
+	}()
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "sha256:exists") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if strings.Contains(r.URL.Path, "sha256:badreq") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(r.URL.Path, "sha256:err500") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer localSrv.Close()
+
+	rc := RegistryConfig{
+		UpstreamRegistryEndpoint:  localSrv.URL,
+		UpstreamRegistryPath:      "images",
+		SignatureUpstreamEndpoint: "https://sig.example.com",
+		InfoURL:                   "https://example.com/info",
+		PrivacyURL:                "https://example.com/privacy",
+		DefaultAWSBaseURL:         localSrv.URL,
+	}
+	known := &KnownRepositories{}
+	repos := map[string]struct{}{"pause": {}, "a": {}}
+	known.repositories.Store(&repos)
+	h := MakeHandler(rc, known)
+
+	run := func(target, remote, auth string, wantCode int) {
+		t.Helper()
+		r := httptest.NewRequest("GET", target, nil)
+		r.RemoteAddr = remote
+		if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != wantCode {
+			t.Fatalf("GET %s (remote=%s): status=%d, want %d", target, remote, w.Code, wantCode)
+		}
+	}
+	const auth = "Bearer 4bf92f3577b34da6a3ce929d0e0e4736"
+
+	run("http://localhost/unknown", "127.0.0.1:1", "", http.StatusNotFound)
+	run("http://localhost/token?service=s&scope=r", "127.0.0.1:1", "", http.StatusOK)
+	run("http://localhost/v2/", "127.0.0.1:1", "", http.StatusUnauthorized)
+	run("http://localhost/v2/", "127.0.0.1:1", auth, http.StatusOK)
+	run("http://localhost/v2/unknown-repo/manifests/latest", "127.0.0.1:1", auth, http.StatusNotFound)
+	run("http://localhost/v2/pause/manifests/latest", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/manifests/sha256:exists", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/manifests/sha256:missing", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/manifests/sha256:missing", "127.0.0.1:1", auth, http.StatusTemporaryRedirect) // missing cache hit
+	run("http://localhost/v2/pause/manifests/sha256-"+strings.Repeat("a", 64)+".sig", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	// non-clean paths (//) hitting joinTarget and upstreamOrSignatureTarget fallback paths
+	run("http://localhost/v2/pause//referrers/sha256:exists?artifactType=x", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause//manifests/sha256:exists", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause//manifests/sha256:missing", "127.0.0.1:1", auth, http.StatusTemporaryRedirect)
+	// blobs: S3 hit (cold + cached), S3 miss fallback to upstream, GCP blob, empty traceID blob
+	run("http://localhost/v2/pause/blobs/sha256:exists", "203.0.113.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/blobs/sha256:exists", "203.0.113.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/blobs/sha256:missing", "203.0.113.1:1", auth, http.StatusTemporaryRedirect)
+	run("http://localhost/v2/pause/blobs/sha256:exists", "35.220.26.1:1", auth, http.StatusTemporaryRedirect)
+
+	// custom randRead success + failure paths
+	origRandRead := randRead
+	t.Cleanup(func() { randRead = origRandRead })
+	randRead = func(b []byte) (int, error) { return len(b), nil }
+	if id, err := GenerateTraceID(); err != nil || len(id) != 32 {
+		t.Fatalf("expected valid ID from custom randRead, got %q, %v", id, err)
+	}
+	randRead = func([]byte) (int, error) { return 0, errors.New("boom") }
+	run("http://localhost/v2/pause/blobs/sha256:exists", "203.0.113.1:1", "", http.StatusTemporaryRedirect)
+	randRead = origRandRead
+
+	// cachedBlobChecker V(3) error + non-OK + cached hit
+	bc := newCachedBlobChecker()
+	blobBase := localSrv.URL + "/containers/images/"
+	bc.BlobExistsBucket(0, blobBase, "sha256:exists", "t")
+	bc.BlobExistsBucket(0, blobBase, "sha256:exists", "t")
+	bc.BlobExistsBucket(0, blobBase, "sha256:missing", "t")
+	bc.BlobExistsBucket(0, "://bad/", "sha256:bad", "t")
+
+	// cachedUpstreamChecker V(3) 400 + 500 + breaker open
+	now := time.Now()
+	uc := newCachedUpstreamChecker()
+	uc.now = func() time.Time { return now }
+	uc.Missing(localSrv.URL+"/v2/pause/manifests/sha256:badreq", "t")
+	for range upstreamFailureThreshold + 1 {
+		uc.Missing(localSrv.URL+"/v2/pause/manifests/sha256:err500", "t")
 	}
 }

@@ -45,6 +45,9 @@ func (f *fakeHead) set(status int, err error) {
 	defer f.mu.Unlock()
 	f.status, f.err = status, err
 }
+func newCachedUpstreamChecker() *cachedUpstreamChecker {
+	return newCachedUpstreamCheckerWithBase("")
+}
 
 func (f *fakeHead) callCount() int {
 	f.mu.Lock()
@@ -254,5 +257,35 @@ func TestUpstreamCheckerDeduplicatesConcurrentChecks(t *testing.T) {
 	// late callers hit the cache, so there is exactly one check either way
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("expected 1 check, got: %d", n)
+	}
+}
+
+func TestUpstreamCheckerMissingParts(t *testing.T) {
+	h := &fakeHead{status: http.StatusOK}
+	now := time.Now()
+	base := "https://europe-west1-docker.pkg.dev/v2"
+	for _, c := range []*cachedUpstreamChecker{
+		newTestUpstreamChecker(h, &now),
+		func() *cachedUpstreamChecker {
+			u := newCachedUpstreamCheckerWithBase(base)
+			u.now = func() time.Time { return now }
+			u.head = h.head
+			return u
+		}(),
+	} {
+		h.set(http.StatusOK, nil)
+		if c.MissingParts(base, "/pause/manifests/sha256:04d3ed4d", "trace1") {
+			t.Fatal("expected found content not to be missing")
+		}
+		if c.MissingParts(base, "/pause/manifests/sha256:04d3ed4d", "trace1") {
+			t.Fatal("expected cached found content not to be missing")
+		}
+		h.set(http.StatusNotFound, nil)
+		if !c.MissingParts(base, "/pause/manifests/sha256:deadbeef", "trace1") {
+			t.Fatal("expected missing content to return true")
+		}
+		if !c.MissingParts(base, "/pause/manifests/sha256:deadbeef", "trace1") {
+			t.Fatal("expected cached missing content to return true")
+		}
 	}
 }

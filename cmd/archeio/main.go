@@ -151,5 +151,5 @@ func setupJSONLogging() {
 	if err != nil {
 		klog.Fatalf("failed to build zap logger: %v", err)
 	}
-	klog.SetLogger(zapr.NewLogger(zLogger))
+	klog.SetLoggerWithOptions(zapr.NewLogger(zLogger), klog.ContextualLogger(true))
 }

@@ -31,40 +31,50 @@ import (
 
 func TestIntegrationCachedBlobChecker(t *testing.T) {
 	t.Parallel()
-	bucket := awsRegionToHostURL("us-east-1", "")
+	blobBase, bucketID := awsRegionToBlobBase("us-east-1", "")
 	blobs := newCachedBlobChecker()
 	testCases := []struct {
 		Name         string
-		BlobURL      string
-		Bucket       string
-		HashKey      string
+		BucketID     uint8
+		BlobBase     string
+		Digest       string
 		ExpectExists bool
 	}{
 		{
 			Name:         "known bucket entry",
-			BlobURL:      bucket + "/containers/images/sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
+			BucketID:     bucketID,
+			BlobBase:     blobBase,
+			Digest:       "sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
 			ExpectExists: true,
 		},
 		// to cover the case that we get a cache hit
 		{
 			Name:         "same-known bucket entry",
-			BlobURL:      bucket + "/containers/images/sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
+			BucketID:     bucketID,
+			BlobBase:     blobBase,
+			Digest:       "sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
 			ExpectExists: true,
 		},
 		{
 			Name:         "known bucket, bad entry",
-			BlobURL:      bucket + "/c0ntainers/images/sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
+			BucketID:     0,
+			BlobBase:     blobBase[:len(blobBase)-len("/containers/images/")] + "/c0ntainers/images/",
+			Digest:       "sha256:da86e6ba6ca197bf6bc5e9d900febd906b133eaa4750e6bed647b0fbe50ed43e",
 			ExpectExists: false,
 		},
 		{
 			Name:         "bogus bucket on domain without webserver",
-			BlobURL:      "http://bogus.k8s.io/foo",
+			BucketID:     0,
+			BlobBase:     "http://bogus.k8s.io/",
+			Digest:       "foo",
 			ExpectExists: false,
 		},
 		// control character makes http.NewRequest fail URL parsing
 		{
 			Name:         "unparseable blob URL",
-			BlobURL:      "http://bogus.k8s.io/foo\nbar",
+			BucketID:     0,
+			BlobBase:     "http://bogus.k8s.io/",
+			Digest:       "foo\nbar",
 			ExpectExists: false,
 		},
 	}
@@ -74,8 +84,7 @@ func TestIntegrationCachedBlobChecker(t *testing.T) {
 	for i := range testCases {
 		tc := testCases[i]
 		t.Run(tc.Name, func(t *testing.T) {
-			url := tc.BlobURL
-			exists := blobs.BlobExists(url, "4bf92f3577b34da6a3ce929d0e0e4736")
+			exists := blobs.BlobExistsBucket(tc.BucketID, tc.BlobBase, tc.Digest, "4bf92f3577b34da6a3ce929d0e0e4736")
 			if exists != tc.ExpectExists {
 				t.Fatalf("expected: %v but got: %v", tc.ExpectExists, exists)
 			}
@@ -84,8 +93,7 @@ func TestIntegrationCachedBlobChecker(t *testing.T) {
 	for i := range testCases {
 		tc := testCases[i]
 		t.Run(tc.Name, func(t *testing.T) {
-			url := tc.BlobURL
-			exists := blobs.BlobExists(url, "")
+			exists := blobs.BlobExistsBucket(tc.BucketID, tc.BlobBase, tc.Digest, "")
 			if exists != tc.ExpectExists {
 				t.Fatalf("expected: %v but got: %v", tc.ExpectExists, exists)
 			}
@@ -127,16 +135,15 @@ func TestIntegrationAllBucketsValid(t *testing.T) {
 			continue
 		}
 		// skip regions that aren't mapped and would've used the default
-		baseURL := awsRegionToHostURL(ipInfo.Region, "")
-		if baseURL == "" {
+		blobBase, _ := awsRegionToBlobBase(ipInfo.Region, "")
+		if blobBase == "" {
 			continue
 		}
 		// for all remaining regions, fetch a real blob to make sure this
 		// bucket will work
 		t.Run(ipInfo.Region, func(t *testing.T) {
 			t.Parallel()
-			url := baseURL + "/containers/images/sha256:" + testBlob
-			// this is test code, the URL is not user supplied
+			url := blobBase + "sha256:" + testBlob
 			// nolint:gosec
 			r, err := http.Get(url)
 			if err != nil {

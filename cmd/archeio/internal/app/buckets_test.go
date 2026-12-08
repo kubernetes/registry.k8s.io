@@ -35,29 +35,82 @@ func TestRegionToAWSRegionToHostURL(t *testing.T) {
 			regions = append(regions, ipInfo.Region)
 		}
 	}
+	idToURL := make(map[uint8]string)
+	urlToID := make(map[string]uint8)
 	for _, region := range regions {
-		url := awsRegionToHostURL(region, "")
-		if url == "" {
+		blobBase, id := awsRegionToBlobBase(region, "")
+		if blobBase == "" {
 			t.Fatalf("received empty string for known region %q", region)
 		}
+		if id == 0 {
+			t.Fatalf("expected non-zero bucketID for known region %q", region)
+		}
+		if prev, ok := idToURL[id]; ok && prev != blobBase {
+			t.Fatalf("bucketID %d maps to multiple URLs: %q and %q", id, prev, blobBase)
+		}
+		if prev, ok := urlToID[blobBase]; ok && prev != id {
+			t.Fatalf("bucket URL %q maps to multiple IDs: %d and %d", blobBase, prev, id)
+		}
+		idToURL[id] = blobBase
+		urlToID[blobBase] = id
 	}
 	// test default region
-	if url := awsRegionToHostURL("nonsensical-region", "____default____"); url != "____default____" {
-		t.Fatalf("received non-empty URL string for made up region \"nonsensical-region\": %q", url)
+	if blobBase, id := awsRegionToBlobBase("nonsensical-region", "____default____"); blobBase != "____default____" || id != 0 {
+		t.Fatalf("unexpected default region result: (%q, %d)", blobBase, id)
 	}
 }
 
 func TestBlobCache(t *testing.T) {
-	bc := &blobCache{}
-	bc.Put("foo")
-	if !bc.Get("foo") {
-		t.Fatal("Cache did not contain key we just put")
+	var bc syncSet[string]
+	k1 := "a-0123456789abcdef"
+	k2 := "b-0123456789abcdef"
+	bc.Put(k1)
+	bc.Put(k1)
+	bc.Put(k2)
+	if !bc.Get(k1) || !bc.Get(k2) {
+		t.Fatal("Cache did not contain keys we just put")
 	}
 	if bc.Get("bar") {
 		t.Fatal("Cache contained key we did not put")
 	}
+	var bk syncSet[blobKey]
+	bk1 := blobKey{bucketID: 1, digest: "sha256:aaa0123456789ab"}
+	bk2 := blobKey{bucketID: 1, digest: "sha256:bbb0123456789ab"}
+	bk.Put(bk1)
+	bk.Put(bk1)
+	bk.Put(bk2)
+	if !bk.Get(bk1) || !bk.Get(bk2) || bk.Get(blobKey{bucketID: 2, digest: "missing"}) {
+		t.Fatal("blobKey syncSet returned unexpected result")
+	}
 }
 
+func TestCachedBlobCheckerLocalServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "sha256:exists") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := newCachedBlobChecker()
+	blobBase := srv.URL + "/containers/images/"
+	if !c.BlobExistsBucket(0, blobBase, "sha256:exists", "trace1") {
+		t.Fatal("expected existing blob to be found")
+	}
+	// cached hit via BlobExistsBucket
+	if !c.BlobExistsBucket(0, blobBase, "sha256:exists", "trace1") {
+		t.Fatal("expected cached blob hit via BlobExistsBucket")
+	}
+	if c.BlobExistsBucket(0, blobBase, "sha256:missing", "trace1") {
+		t.Fatal("expected missing blob to return false")
+	}
+	// bad URL triggers headStatus request creation error
+	if c.BlobExistsBucket(0, "://bad-url/", "sha256:bad", "trace1") {
+		t.Fatal("expected invalid URL to return false")
+	}
+}
 func TestHeadStatusAcceptsManifests(t *testing.T) {
 	for _, mediaType := range []string{
 		"application/vnd.oci.image.index.v1+json",

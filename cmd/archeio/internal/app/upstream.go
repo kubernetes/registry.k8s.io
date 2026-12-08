@@ -18,6 +18,7 @@ package app
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,6 +49,9 @@ type upstreamChecker interface {
 	// traceID is propagated on the outbound probe for log correlation and
 	// must not affect caching
 	Missing(contentURL, traceID string) bool
+	// MissingParts checks whether base+suffix is missing without building
+	// base+suffix on cache hits.
+	MissingParts(base, suffix, traceID string) bool
 }
 
 // cachedUpstreamChecker checks with an HTTP HEAD request if content exists in
@@ -56,10 +60,12 @@ type upstreamChecker interface {
 // same content are deduplicated, and consecutive failures skip checks for a
 // while so that regional upstream outages don't stall requests.
 type cachedUpstreamChecker struct {
-	found blobCache
+	base  string
+	found syncSet[string]
 	group singleflight.Group
+	v3    klog.Verbose
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	missing   map[string]time.Time
 	sweepAt   time.Time
 	failures  int
@@ -70,61 +76,105 @@ type cachedUpstreamChecker struct {
 	head func(url, traceID string) (int, error)
 }
 
-func newCachedUpstreamChecker() *cachedUpstreamChecker {
+func newCachedUpstreamCheckerWithBase(base string) *cachedUpstreamChecker {
 	return &cachedUpstreamChecker{
+		base:    base,
 		missing: map[string]time.Time{},
 		now:     time.Now,
 		head:    headStatus,
+		v3:      klog.V(3),
 	}
 }
 
+func (c *cachedUpstreamChecker) cacheKey(contentURL string) string {
+	if c.base != "" {
+		return strings.TrimPrefix(contentURL, c.base)
+	}
+	return contentURL
+}
+
 func (c *cachedUpstreamChecker) Missing(contentURL, traceID string) bool {
-	if c.found.Get(contentURL) {
+	return c.missingByParts(c.cacheKey(contentURL), "", contentURL, traceID)
+}
+
+// MissingParts checks if base+suffix is missing without concatenating base+suffix on cache hits.
+func (c *cachedUpstreamChecker) MissingParts(base, suffix, traceID string) bool {
+	if c.base != "" && base == c.base {
+		return c.missingByParts(suffix, base, "", traceID)
+	}
+	return c.Missing(base+suffix, traceID)
+}
+
+func (c *cachedUpstreamChecker) missingByParts(key, base, contentURL, traceID string) bool {
+	if c.found.Get(key) {
 		return false
 	}
 	now := c.now()
-	c.mu.Lock()
-	expiry, cached := c.missing[contentURL]
+	c.mu.RLock()
+	expiry, cached := c.missing[key]
 	open := now.Before(c.openUntil)
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if cached && now.Before(expiry) {
-		klog.V(3).InfoS("content found in upstream missing cache", "url", contentURL, "traceID", traceID)
+		if c.v3.Enabled() {
+			if contentURL == "" {
+				contentURL = base + key
+			}
+			c.v3.InfoS("content found in upstream missing cache", "url", contentURL, "traceID", traceID)
+		}
 		return true
 	}
+	if contentURL == "" {
+		contentURL = base + key
+	}
 	if open {
-		klog.V(3).InfoS("skipping upstream check, recent checks failed", "url", contentURL, "traceID", traceID)
+		if c.v3.Enabled() {
+			c.v3.InfoS("skipping upstream check, recent checks failed", "url", contentURL, "traceID", traceID)
+		}
 		return false
 	}
-	missing, _, _ := c.group.Do(contentURL, func() (any, error) {
-		return c.check(contentURL, traceID), nil
+	// Clone key before singleflight/caching so positive and negative caches
+	// never retain the backing request URI buffer.
+	key = strings.Clone(key)
+	missing, _, _ := c.group.Do(key, func() (any, error) {
+		return c.check(key, contentURL, traceID), nil
 	})
 	return missing.(bool)
 }
 
-func (c *cachedUpstreamChecker) check(contentURL, traceID string) bool {
-	klog.V(3).InfoS("content not yet in upstream existence cache; checking remote", "url", contentURL, "traceID", traceID)
+func (c *cachedUpstreamChecker) check(key, contentURL, traceID string) bool {
+	if c.v3.Enabled() {
+		c.v3.InfoS("content not yet in upstream existence cache; checking remote", "url", contentURL, "traceID", traceID)
+	}
 	status, err := c.head(contentURL, traceID)
+	if err == nil && status == http.StatusOK {
+		// populate lock-free found set outside c.mu
+		c.found.Put(key)
+		c.mu.Lock()
+		c.failures = 0
+		delete(c.missing, key)
+		c.mu.Unlock()
+		return false
+	}
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
-	case err == nil && status == http.StatusOK:
-		c.failures = 0
-		c.found.Put(contentURL)
-		delete(c.missing, contentURL)
-		return false
 	case err == nil && status == http.StatusNotFound:
 		c.failures = 0
-		c.putMissing(contentURL, now)
+		c.putMissing(key, now)
 		return true
 	case err == nil && status >= 400 && status < 500 && status != http.StatusTooManyRequests:
 		// the upstream answered, for example 400 for a malformed digest,
 		// which clients can send at will, so it must not trip the breaker
-		klog.V(3).InfoS("upstream rejected content check", "url", contentURL, "status", status, "traceID", traceID)
+		if c.v3.Enabled() {
+			c.v3.InfoS("upstream rejected content check", "url", contentURL, "status", status, "traceID", traceID)
+		}
 		c.failures = 0
 		return false
 	}
-	klog.V(3).InfoS("failed to check upstream content", "url", contentURL, "status", status, "err", err, "traceID", traceID)
+	if c.v3.Enabled() {
+		c.v3.InfoS("failed to check upstream content", "url", contentURL, "status", status, "err", err, "traceID", traceID)
+	}
 	c.failures++
 	if c.failures >= upstreamFailureThreshold {
 		klog.InfoS("skipping upstream checks after consecutive failures", "failures", c.failures, "cooldown", upstreamBreakerCooldown)
