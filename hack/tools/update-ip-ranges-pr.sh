@@ -22,16 +22,17 @@ set -o errexit -o nounset -o pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." &> /dev/null && pwd -P)"
 cd "${REPO_ROOT}"
 
-# Git author/committer identity for automated commits.
-readonly GIT_NAME="${GIT_NAME:-Kubernetes Prow Robot}"
-readonly GIT_EMAIL="${GIT_EMAIL:-75457971+k8s-infra-ci-robot@users.noreply.github.com}"
+# Optional git author/committer overrides (defaults to local git config).
+readonly GIT_NAME="${GIT_NAME:-}"
+readonly GIT_EMAIL="${GIT_EMAIL:-}"
 
 # GitHub user and token path used to push to the fork and open PRs.
-readonly GITHUB_USER="${GITHUB_USER:-k8s-infra-ci-robot}"
+# If GITHUB_USER is unset, it is resolved from the token via `gh api user`.
+GITHUB_USER="${GITHUB_USER:-}"
 readonly GITHUB_TOKEN_PATH="${GITHUB_TOKEN_PATH:-/etc/github-token/token}"
 
 # Fork repository and branch to push updates to.
-readonly FORK_GITHUB_USER="${FORK_GITHUB_USER:-${GITHUB_USER}}"
+FORK_GITHUB_USER="${FORK_GITHUB_USER:-}"
 readonly FORK_GITHUB_REPO="${FORK_GITHUB_REPO:-registry.k8s.io}"
 readonly FORK_BRANCH="${FORK_BRANCH:-auto-update-ip-ranges}"
 readonly FORK_REMOTE_NAME="${FORK_REMOTE_NAME:-ip-ranges-fork}"
@@ -42,13 +43,13 @@ readonly BASE_GITHUB_REPO="${BASE_GITHUB_REPO:-registry.k8s.io}"
 readonly BASE_BRANCH="${BASE_BRANCH:-main}"
 
 # When true, include `/label skip-review` in the PR body for Tide auto-merge.
-readonly SKIP_REVIEW="${SKIP_REVIEW:-true}"
+readonly SKIP_REVIEW="${SKIP_REVIEW:-false}"
 # When true, run codegen and verification without committing, pushing, or opening a PR.
 readonly DRY_RUN="${DRY_RUN:-false}"
 
 readonly DATA_DIR="pkg/net/cloudcidrs/internal/ranges2go/data"
 readonly GENERATED_FILE="pkg/net/cloudcidrs/zz_generated_range_data.go"
-readonly FORK_REMOTE_URL="${FORK_REMOTE_URL:-https://github.com/${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}.git}"
+FORK_REMOTE_URL="${FORK_REMOTE_URL:-}"
 
 TMP_DIR=""
 ASKPASS_SCRIPT=""
@@ -80,8 +81,18 @@ ensure_dependencies() {
         exit 1
     fi
 
+    if [[ -z "${GIT_NAME}" && -z "${GIT_AUTHOR_NAME:-}" ]] && ! git config --get user.name >/dev/null 2>&1; then
+        >&2 echo "ERROR: git user.name is not configured; set GIT_NAME or configure git user.name"
+        exit 1
+    fi
+
+    if [[ -z "${GIT_EMAIL}" && -z "${GIT_AUTHOR_EMAIL:-}" ]] && ! git config --get user.email >/dev/null 2>&1; then
+        >&2 echo "ERROR: git user.email is not configured; set GIT_EMAIL or configure git user.email"
+        exit 1
+    fi
+
     if [[ ! -r "${GITHUB_TOKEN_PATH}" ]]; then
-        >&2 echo "ERROR: GitHub token file is not readable: ${GITHUB_TOKEN_PATH}"
+        >&2 echo "ERROR: GitHub token file is not readable: ${GITHUB_TOKEN_PATH} (set GITHUB_TOKEN_PATH)"
         exit 1
     fi
 
@@ -99,6 +110,22 @@ ensure_dependencies() {
     if ! command -v pr-creator >/dev/null 2>&1; then
         >&2 echo "ERROR: pr-creator is required"
         exit 1
+    fi
+
+    if [[ -z "${GITHUB_USER}" ]]; then
+        GITHUB_USER="$(GH_TOKEN="${GITHUB_TOKEN}" gh api user --jq .login)"
+        if [[ -z "${GITHUB_USER}" ]]; then
+            >&2 echo "ERROR: failed to resolve GitHub login from token; set GITHUB_USER"
+            exit 1
+        fi
+    fi
+
+    if [[ -z "${FORK_GITHUB_USER}" ]]; then
+        FORK_GITHUB_USER="${GITHUB_USER}"
+    fi
+
+    if [[ -z "${FORK_REMOTE_URL}" ]]; then
+        FORK_REMOTE_URL="https://github.com/${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}.git"
     fi
 }
 
@@ -189,10 +216,14 @@ main() {
         exit 0
     fi
 
-    export GIT_AUTHOR_NAME="${GIT_NAME}"
-    export GIT_AUTHOR_EMAIL="${GIT_EMAIL}"
-    export GIT_COMMITTER_NAME="${GIT_NAME}"
-    export GIT_COMMITTER_EMAIL="${GIT_EMAIL}"
+    if [[ -n "${GIT_NAME}" ]]; then
+        export GIT_AUTHOR_NAME="${GIT_NAME}"
+        export GIT_COMMITTER_NAME="${GIT_NAME}"
+    fi
+    if [[ -n "${GIT_EMAIL}" ]]; then
+        export GIT_AUTHOR_EMAIL="${GIT_EMAIL}"
+        export GIT_COMMITTER_EMAIL="${GIT_EMAIL}"
+    fi
 
     git add -- "${DATA_DIR}" "${GENERATED_FILE}"
     git commit -m "chore: refresh cloud IP ranges (${today})"
