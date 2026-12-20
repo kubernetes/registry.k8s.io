@@ -15,7 +15,7 @@
 # limitations under the License.
 
 # Refresh cloud IP ranges via codegen and open/update a PR with any changes.
-# Intended to run weekly on k8s-infra-prow-build-trusted.
+# Intended to run weekly on k8s-infra-prow-build-trusted, or manually by a maintainer.
 
 set -o errexit -o nounset -o pipefail
 
@@ -28,8 +28,11 @@ readonly GIT_EMAIL="${GIT_EMAIL:-}"
 
 # GitHub user and token path used to push to the fork and open PRs.
 # If GITHUB_USER is unset, it is resolved from the token via `gh api user`.
+# If GITHUB_TOKEN_PATH is unset, /etc/github-token/token, GH_TOKEN,
+# GITHUB_TOKEN, and `gh auth token` are checked in order.
 GITHUB_USER="${GITHUB_USER:-}"
-readonly GITHUB_TOKEN_PATH="${GITHUB_TOKEN_PATH:-/etc/github-token/token}"
+readonly GITHUB_TOKEN_PATH="${GITHUB_TOKEN_PATH:-}"
+readonly DEFAULT_PROW_TOKEN_PATH="/etc/github-token/token"
 
 # Fork repository and branch to push updates to.
 FORK_GITHUB_USER="${FORK_GITHUB_USER:-}"
@@ -52,8 +55,9 @@ readonly GENERATED_FILE="pkg/net/cloudcidrs/zz_generated_range_data.go"
 FORK_REMOTE_URL="${FORK_REMOTE_URL:-}"
 
 TMP_DIR=""
+TOKEN_FILE=""
 ASKPASS_SCRIPT=""
-GITHUB_TOKEN=""
+RESOLVED_GITHUB_TOKEN=""
 ADDED_REMOTE="false"
 
 cleanup() {
@@ -66,6 +70,47 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 
+resolve_github_token() {
+    if [[ -n "${GITHUB_TOKEN_PATH}" ]]; then
+        if [[ ! -r "${GITHUB_TOKEN_PATH}" ]]; then
+            >&2 echo "ERROR: GitHub token file is not readable: ${GITHUB_TOKEN_PATH}"
+            exit 1
+        fi
+        RESOLVED_GITHUB_TOKEN="$(tr -d '\r\n' < "${GITHUB_TOKEN_PATH}")"
+        if [[ -z "${RESOLVED_GITHUB_TOKEN}" ]]; then
+            >&2 echo "ERROR: GitHub token file is empty: ${GITHUB_TOKEN_PATH}"
+            exit 1
+        fi
+        return 0
+    fi
+
+    if [[ -r "${DEFAULT_PROW_TOKEN_PATH}" ]]; then
+        RESOLVED_GITHUB_TOKEN="$(tr -d '\r\n' < "${DEFAULT_PROW_TOKEN_PATH}")"
+        if [[ -z "${RESOLVED_GITHUB_TOKEN}" ]]; then
+            >&2 echo "ERROR: GitHub token file is empty: ${DEFAULT_PROW_TOKEN_PATH}"
+            exit 1
+        fi
+        return 0
+    fi
+
+    if [[ -n "${GH_TOKEN:-}" ]]; then
+        RESOLVED_GITHUB_TOKEN="${GH_TOKEN}"
+        return 0
+    fi
+
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        RESOLVED_GITHUB_TOKEN="${GITHUB_TOKEN}"
+        return 0
+    fi
+
+    if RESOLVED_GITHUB_TOKEN="$(gh auth token 2>/dev/null)" && [[ -n "${RESOLVED_GITHUB_TOKEN}" ]]; then
+        return 0
+    fi
+
+    >&2 echo "ERROR: no GitHub token found; authenticate with 'gh auth login', set GH_TOKEN/GITHUB_TOKEN, or set GITHUB_TOKEN_PATH"
+    exit 1
+}
+
 ensure_dependencies() {
     if ! command -v git >/dev/null 2>&1; then
         >&2 echo "ERROR: git is required"
@@ -74,6 +119,11 @@ ensure_dependencies() {
 
     if [[ "${DRY_RUN}" == "true" ]]; then
         return 0
+    fi
+
+    if ! command -v gh >/dev/null 2>&1; then
+        >&2 echo "ERROR: GitHub CLI (gh) is required; install it from https://cli.github.com/"
+        exit 1
     fi
 
     if ! git diff --quiet -- "${DATA_DIR}" "${GENERATED_FILE}"; then
@@ -91,29 +141,10 @@ ensure_dependencies() {
         exit 1
     fi
 
-    if [[ ! -r "${GITHUB_TOKEN_PATH}" ]]; then
-        >&2 echo "ERROR: GitHub token file is not readable: ${GITHUB_TOKEN_PATH} (set GITHUB_TOKEN_PATH)"
-        exit 1
-    fi
-
-    GITHUB_TOKEN="$(tr -d '\r\n' < "${GITHUB_TOKEN_PATH}")"
-    if [[ -z "${GITHUB_TOKEN}" ]]; then
-        >&2 echo "ERROR: GitHub token file is empty: ${GITHUB_TOKEN_PATH}"
-        exit 1
-    fi
-
-    if ! command -v gh >/dev/null 2>&1; then
-        >&2 echo "ERROR: gh CLI is required"
-        exit 1
-    fi
-
-    if ! command -v pr-creator >/dev/null 2>&1; then
-        >&2 echo "ERROR: pr-creator is required"
-        exit 1
-    fi
+    resolve_github_token
 
     if [[ -z "${GITHUB_USER}" ]]; then
-        GITHUB_USER="$(GH_TOKEN="${GITHUB_TOKEN}" gh api user --jq .login)"
+        GITHUB_USER="$(GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh api user --jq .login)"
         if [[ -z "${GITHUB_USER}" ]]; then
             >&2 echo "ERROR: failed to resolve GitHub login from token; set GITHUB_USER"
             exit 1
@@ -132,12 +163,19 @@ ensure_dependencies() {
 setup_git_auth() {
     TMP_DIR="$(mktemp -d)"
     chmod 0700 "${TMP_DIR}"
+
+    TOKEN_FILE="${TMP_DIR}/github-token"
+    (
+        umask 0077
+        printf '%s\n' "${RESOLVED_GITHUB_TOKEN}" > "${TOKEN_FILE}"
+    )
+
     ASKPASS_SCRIPT="${TMP_DIR}/git-askpass.sh"
     cat >"${ASKPASS_SCRIPT}" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
     *Username*|*username*) printf '%s\n' "${GITHUB_USER}" ;;
-    *Password*|*password*) tr -d '\r\n' < "${GITHUB_TOKEN_PATH}"; printf '\n' ;;
+    *Password*|*password*) tr -d '\r\n' < "${TOKEN_FILE}"; printf '\n' ;;
 esac
 EOF
     chmod 0700 "${ASKPASS_SCRIPT}"
@@ -148,12 +186,12 @@ git_with_auth() {
         GIT_TERMINAL_PROMPT=0 \
         GIT_ASKPASS="${ASKPASS_SCRIPT}" \
         GITHUB_USER="${GITHUB_USER}" \
-        GITHUB_TOKEN_PATH="${GITHUB_TOKEN_PATH}" \
+        TOKEN_FILE="${TOKEN_FILE}" \
         git "$@"
 }
 
 ensure_fork() {
-    if GH_TOKEN="${GITHUB_TOKEN}" gh repo view "${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}" >/dev/null 2>&1; then
+    if GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh repo view "${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}" >/dev/null 2>&1; then
         return 0
     fi
 
@@ -163,14 +201,14 @@ ensure_fork() {
     fi
 
     echo "Fork ${FORK_GITHUB_USER}/${FORK_GITHUB_REPO} not found; creating fork of ${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}..."
-    GH_TOKEN="${GITHUB_TOKEN}" gh repo fork "${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}" \
+    GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh repo fork "${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}" \
         --clone=false \
         --remote=false \
         --fork-name="${FORK_GITHUB_REPO}"
 
     local attempt
     for attempt in $(seq 1 10); do
-        if GH_TOKEN="${GITHUB_TOKEN}" gh repo view "${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}" >/dev/null 2>&1; then
+        if GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh repo view "${FORK_GITHUB_USER}/${FORK_GITHUB_REPO}" >/dev/null 2>&1; then
             return 0
         fi
         echo "Waiting for fork ${FORK_GITHUB_USER}/${FORK_GITHUB_REPO} to become available (${attempt}/10)..."
@@ -187,6 +225,40 @@ setup_fork_remote() {
     else
         git remote add "${FORK_REMOTE_NAME}" "${FORK_REMOTE_URL}"
         ADDED_REMOTE="true"
+    fi
+}
+
+create_or_update_pr() {
+    local pr_title="$1"
+    local pr_body="$2"
+
+    local existing_pr
+    existing_pr="$(
+        GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh pr list \
+            --repo "${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}" \
+            --state open \
+            --base "${BASE_BRANCH}" \
+            --head "${FORK_BRANCH}" \
+            --limit 10 \
+            --json number,headRepositoryOwner \
+            --jq ".[] | select((.headRepositoryOwner.login | ascii_downcase) == (\"${FORK_GITHUB_USER}\" | ascii_downcase)) | .number" \
+            | head -n 1
+    )"
+
+    if [[ -n "${existing_pr}" ]]; then
+        echo "Updating existing PR #${existing_pr} in ${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}..."
+        GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh pr edit "${existing_pr}" \
+            --repo "${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}" \
+            --title "${pr_title}" \
+            --body "${pr_body}"
+    else
+        echo "Creating PR for ${FORK_GITHUB_USER}:${FORK_BRANCH} -> ${BASE_GITHUB_USER}:${BASE_BRANCH}..."
+        GH_TOKEN="${RESOLVED_GITHUB_TOKEN}" gh pr create \
+            --repo "${BASE_GITHUB_USER}/${BASE_GITHUB_REPO}" \
+            --base "${BASE_BRANCH}" \
+            --head "${FORK_GITHUB_USER}:${FORK_BRANCH}" \
+            --title "${pr_title}" \
+            --body "${pr_body}"
     fi
 }
 
@@ -250,6 +322,7 @@ main() {
         exit "${ls_remote_rc}"
     fi
 
+    local pr_title="chore: refresh cloud IP ranges (${today})"
     local pr_body
     pr_body="Automated weekly refresh of AWS, GCP, and Azure cloud IP ranges via \`make codegen\`."
     pr_body+=$'\n\n```\n'"${diff_stat}"$'\n```'
@@ -259,18 +332,7 @@ main() {
         pr_body+=$'\n\n/label skip-review'
     fi
 
-    echo "Creating or updating PR for ${FORK_GITHUB_USER}:${FORK_BRANCH} -> ${BASE_GITHUB_USER}:${BASE_BRANCH}..."
-    pr-creator \
-        --github-token-path="${GITHUB_TOKEN_PATH}" \
-        --org="${BASE_GITHUB_USER}" \
-        --repo="${BASE_GITHUB_REPO}" \
-        --branch="${BASE_BRANCH}" \
-        --source="${FORK_GITHUB_USER}:${FORK_BRANCH}" \
-        --head-branch="${FORK_BRANCH}" \
-        --title="chore: refresh cloud IP ranges (${today})" \
-        --body="${pr_body}" \
-        --allow-mods=true \
-        --confirm
+    create_or_update_pr "${pr_title}" "${pr_body}"
 }
 
 main "$@"
