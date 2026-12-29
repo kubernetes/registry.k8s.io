@@ -40,6 +40,7 @@ For specific tools we have these guides:
 - For kubeadm see: [kubeadm.md](./kubeadm.md)
 - For kOps see: [kOps.md](./kOps.md)
 - For Cluster API see: [cluster-api.md](./cluster-api.md)
+- For e2e tests / conformance tests see: [e2e-tests.md](./e2e-tests.md)
 
 
 ## Mirroring Images
@@ -163,6 +164,7 @@ For specific tools we have these guides:
 - For kubeadm see: [kubeadm.md](./kubeadm.md)
 - For kOps see: [kOps.md](./kOps.md)
 - For Cluster API see: [cluster-api.md](./cluster-api.md)
+- For e2e tests / conformance tests see: [e2e-tests.md](./e2e-tests.md)
 
 [identifying-images]: #Identifying-Images-To-Mirror
 [mirroring-images]: #Mirroring-Images
