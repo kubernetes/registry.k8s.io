@@ -43,5 +43,7 @@ their [registry keys](https://github.com/kubernetes/kubernetes/blob/v1.38.0/test
 Check the keys for your release.
 
 Pass `--kube-test-repo-list=repo-list.yaml` to your usual `e2e.test`
-invocation, or set `KUBE_TEST_REPO_LIST` to the file path. Listing images
-does not check whether nodes can pull from the mirror.
+invocation, or set `KUBE_TEST_REPO_LIST` to the file path. Keep
+`KUBE_TEST_REPO` unset: when set, it remaps images and takes precedence over
+the repo list. Listing images does not check whether nodes can pull from the
+mirror.
